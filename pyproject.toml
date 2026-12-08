@@ -1,7 +1,7 @@
 [project]
 name = "superboard-to-pptx"
 version = "0.1.0"
-description = "Convert Superboard JSON slides to editable PowerPoint presentations"
+description = "Convert Superboard ZIP archives to editable PowerPoint presentations"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"

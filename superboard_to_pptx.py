@@ -1,7 +1,6 @@
-"""Convert a Superboard JSON directory to an editable PowerPoint presentation.
+"""Convert a Superboard ZIP archive to an editable PowerPoint presentation.
 
-Run with uv run superboard_to_pptx.py ppt output.pptx.
-Media is downloaded from the default CDN as needed. Use --assets to supply local copies.
+uv run superboard_to_pptx.py document.superboard output.pptx
 """
 
 import argparse
@@ -10,12 +9,14 @@ import math
 import mimetypes
 import sys
 from collections import Counter, defaultdict
+from http.client import HTTPException
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from unicodedata import east_asian_width
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import urlopen
+from zipfile import BadZipFile, ZipFile
 
 from lxml import etree
 from pptx import Presentation
@@ -304,9 +305,11 @@ def set_paint(shape, paint):
 
 
 class Assets:
-    def __init__(self, directories, base_url, table):
+    def __init__(self, directories, base_url, table, *, require_assets=False, verbose=False):
         self.directories = directories
         self.base_url = base_url
+        self.require_assets = require_assets
+        self.verbose = verbose
         self.by_id = {entry["realId"]: entry["url"] for entry in items(table.get("tables"))}
         self.index = defaultdict(list)
         self.cache = {}
@@ -339,21 +342,26 @@ class Assets:
 
         error = None
         data = None
+        url = None
         if len(available) == 1:
             data = available[0].read_bytes()
         elif len(available) > 1:
             error = "multiple matching files"
         elif self.base_url and safe_parts:
             url = self.base_url + "/" + quote(path.as_posix(), safe="/")
+            if self.verbose:
+                print(f"Downloading asset from {url}", file=sys.stderr, flush=True)
             try:
                 with urlopen(url, timeout=15) as response:
                     data = response.read()
-            except OSError as exc:
-                error = str(exc)
+            except (OSError, HTTPException) as exc:
+                error = str(exc) or type(exc).__name__
         if data and expected_size and len(data) != expected_size:
             error = f"expected {expected_size} bytes, got {len(data)}"
             data = None
         if not data:
+            if url is not None and self.require_assets:
+                raise ValueError(f"Failed to download required asset from {url} ({error or 'empty response'})")
             self.missing[key] = (filename or "unnamed asset", error)
             data = None
         self.cache[key] = data
@@ -738,7 +746,21 @@ def page_paths(directory, document):
     return ordered
 
 
-def convert(source, output, asset_dirs, asset_base_url, require_assets):
+def convert(source, output, asset_dirs, asset_base_url, require_assets, *, verbose=False):
+    """Convert a ZIP archive, with directory input for development and testing."""
+    if source.is_dir():
+        return _convert_directory(source, output, asset_dirs, asset_base_url, require_assets, verbose=verbose)
+
+    with TemporaryDirectory(prefix="superboard-") as directory:
+        try:
+            with ZipFile(source) as archive:
+                archive.extractall(directory)
+        except (BadZipFile, RuntimeError) as exc:
+            raise ValueError(f"Cannot extract ZIP archive {source}: {exc}") from exc
+        return _convert_directory(Path(directory), output, asset_dirs, asset_base_url, require_assets, verbose=verbose)
+
+
+def _convert_directory(source, output, asset_dirs, asset_base_url, require_assets, *, verbose):
     document_path = source / "document.json"
     document = read_json(document_path) if document_path.is_file() else {}
     files = page_paths(source, document)
@@ -752,7 +774,8 @@ def convert(source, output, asset_dirs, asset_base_url, require_assets):
                for master in items(config.get("masterSlides"))
                for layout in items(master.get("layoutSlides"))}
     directories = list(dict.fromkeys([source.resolve(), *(path.resolve() for path in asset_dirs)]))
-    assets = Assets(directories, asset_base_url, document.get("resourceTable") or {})
+    assets = Assets(directories, asset_base_url, document.get("resourceTable") or {},
+                    require_assets=require_assets, verbose=verbose)
     warnings = Counter()
     presentation = Presentation()
     presentation.slide_width, presentation.slide_height = map(emu, canvas)
@@ -795,18 +818,20 @@ def convert(source, output, asset_dirs, asset_base_url, require_assets):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Convert Superboard JSON to PPTX.")
-    parser.add_argument("source", type=Path, help="Superboard JSON directory")
+    parser = argparse.ArgumentParser(description="Convert Superboard ZIP to editable PPTX.")
+    parser.add_argument("source", type=Path,
+                        help="Superboard ZIP (directories for dev/test only)")
     parser.add_argument("output", type=Path, help="Output .pptx file")
     parser.add_argument("--assets", type=Path, action="append", default=[], metavar="DIR",
                         help="Local asset directory (repeatable)")
     parser.add_argument("--asset-base-url", default="https://cdncs.ykt.cbern.com.cn/v0.1/static",
                         metavar="URL", help="Asset URL prefix (empty for local only)")
     parser.add_argument("--require-assets", action=argparse.BooleanOptionalAction, default=True,
-                        help="Fail if assets are missing (default)")
+                        help="Require assets and stop on download failure (default)")
+    parser.add_argument("--verbose", action="store_true", help="Log remote asset downloads")
     args = parser.parse_args()
-    if not args.source.is_dir():
-        parser.error(f"Source directory does not exist: {args.source}")
+    if not (args.source.is_dir() or args.source.is_file()):
+        parser.error(f"Expected a Superboard ZIP archive at {args.source}")
     if any(not path.is_dir() for path in args.assets):
         parser.error("--assets must point to an existing directory")
     if args.output.suffix.lower() != ".pptx":
@@ -817,7 +842,8 @@ def main():
             parser.error("--asset-base-url must be an HTTP(S) URL without a query or fragment")
     try:
         convert(args.source, args.output, args.assets,
-                args.asset_base_url.rstrip("/") if args.asset_base_url else None, args.require_assets)
+                args.asset_base_url.rstrip("/") if args.asset_base_url else None, args.require_assets,
+                verbose=args.verbose)
     except (OSError, ValueError, KeyError) as exc:
         parser.exit(1, f"Conversion failed: {exc}\n")
 
