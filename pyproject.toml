@@ -1,0 +1,19 @@
+[project]
+name = "superboard-to-pptx"
+version = "0.1.0"
+description = "Convert Superboard JSON slides to editable PowerPoint presentations"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "lxml",
+    "python-pptx==1.0.2",
+]
+
+[tool.pyrefly]
+python-interpreter-path = ".venv/bin/python"
+
+[tool.pyrefly.errors]
+no-matching-overload = "ignore"
+missing-attribute = "ignore"
+bad-argument-type = "ignore"
