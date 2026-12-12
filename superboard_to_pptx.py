@@ -467,11 +467,14 @@ def add_table(shapes, box, source):
 
     for data_row in items(source.get("rowDataList")):
         for data in items(data_row.get("cellDataList")):
+            row_span, col_span = data.get("rowSpan", 1), data.get("colSpan", 1)
+            # Merged-cell placeholders can have indices outside the table grid.
+            if row_span == 0 or col_span == 0:
+                continue
             row, col = data["rowIndex"], data["columnIndex"]
             cell = table.cell(row, col)
             if cell.is_spanned:
                 continue
-            row_span, col_span = data.get("rowSpan", 1), data.get("colSpan", 1)
             if row_span > 1 or col_span > 1:
                 cell.merge(table.cell(row + row_span - 1, col + col_span - 1))
             width = sum(table.columns[i].width.pt for i in range(col, col + col_span))
