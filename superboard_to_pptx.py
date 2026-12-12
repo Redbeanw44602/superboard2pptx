@@ -406,23 +406,27 @@ def add_picture(shapes, box, data, source, warnings):
     return pic
 
 
-def add_audio(shapes, slide, box, data, filename):
-    picture = shapes.add_picture(BytesIO(SPEAKER_IMAGE_BYTES), *emu_box(box))
-    content_type = mimetypes.guess_type(filename)[0] or "audio/mpeg"
-    media = Video.from_blob(data, content_type, filename)
+MEDIA_TYPES = {"AudioShape": "audio", "VideoShape": "video"}
+
+
+def embed_media(slide, picture, data, filename, media_type):
+    # Build both relationships here so grouped media work and write_timing
+    # can assign unique timing IDs alongside the slide's animations.
+    is_video = media_type == "video"
+    content_type = mimetypes.guess_type(filename)[0] or ("video/mp4" if is_video else "audio/mpeg")
+    media = Video.from_blob(data, content_type, filename if PurePosixPath(filename).suffix else None)
     part = slide.part
     media_part = part.package.get_or_add_media_part(media)
     media_id = part.relate_to(media_part, RT.MEDIA)
-    audio_id = part.relate_to(media_part, RT.AUDIO)
+    file_id = part.relate_to(media_part, RT.VIDEO if is_video else RT.AUDIO)
     nv = picture._element.nvPicPr
     element("a:hlinkClick", nv.cNvPr, **{"r:id": "", "action": "ppaction://media"})
-    element("a:audioFile", nv.nvPr, **{"r:link": audio_id})
+    element(f"a:{media_type}File", nv.nvPr, **{"r:link": file_id})
     ext = element("p:ext", element("p:extLst", nv.nvPr),
                   uri="{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}")
     media_xml = etree.SubElement(ext, "{http://schemas.microsoft.com/office/powerpoint/2010/main}media",
                                 nsmap={"p14": "http://schemas.microsoft.com/office/powerpoint/2010/main"})
     media_xml.set(qn("r:embed"), media_id)
-    return picture
 
 
 def fit_table_label(text, width):
@@ -552,7 +556,7 @@ def visibility(parent, ids, shape_id, visible, delay=0):
     element("p:strVal", element("p:to", setter), val="visible" if visible else "hidden")
 
 
-def write_timing(slide, animations, audio, canvas, warnings):
+def write_timing(slide, animations, media, canvas, warnings):
     supported = []
     for data, shape_id in sorted(animations, key=lambda entry: entry[0].get("order", 0)):
         effect = name(data["name"])
@@ -563,7 +567,7 @@ def write_timing(slide, animations, audio, canvas, warnings):
         if data.get("triggerShapeId") is not None:
             warnings["Interactive animation triggers converted to slide clicks"] += 1
         supported.append((data, shape_id, effect, path))
-    if not supported and not audio:
+    if not supported and not media:
         return
 
     ids = iter(range(1, sys.maxsize))
@@ -622,12 +626,13 @@ def write_timing(slide, animations, audio, canvas, warnings):
                                  pathEditMode="relative", rAng=0)
                 animation_behavior(motion, ids, shape_id, duration, additive="base")
 
-    for data, shape_id in audio:
-        media = element("p:cMediaNode", element("p:audio", root), vol=80000)
+    for data, shape_id in media:
+        media_type = MEDIA_TYPES[data["astype"]]
+        playback = element("p:cMediaNode", element(f"p:{media_type}", root), vol=80000)
         attrs = {"repeatCount": "indefinite"} if data.get("isLoopPlay") else {}
-        node = element("p:cTn", media, id=next(ids), fill="hold", display=0, **attrs)
+        node = element("p:cTn", playback, id=next(ids), fill="hold", display=0, **attrs)
         start_condition(node, 0 if data.get("isAutoPlay") else "indefinite")
-        target(media, shape_id)
+        target(playback, shape_id)
 
 
 def write_transition(slide, data, warnings):
@@ -652,12 +657,13 @@ class SlideConverter:
         self.assets = assets
         self.warnings = warnings
         self.animations = []
-        self.audio = []
+        self.media = []
 
     def add(self, source, shapes, background=False, container=False):
         if source.get("visible") is False:
             return
         kind = source.get("astype")
+        media_type = MEDIA_TYPES.get(kind)
         box = bounds(source)
         paint = source.get("paint") or {}
         fill = paint.get("fill") or {}
@@ -684,18 +690,22 @@ class SlideConverter:
                 self.add(child, graphic.shapes, background)
             transform_shape(graphic, box, transform, group=True)
             shapes._recalculate_extents()
-        elif kind in ("ImageShape", "AudioShape") or fill.get("astype") == "ImageFill":
-            resource = (source.get("resource") if kind == "AudioShape" else
+        elif media_type or kind == "ImageShape" or fill.get("astype") == "ImageFill":
+            resource = (source.get("resource") if media_type else
                         source.get("imageRes") or fill.get("imageRes")) or {}
             fmt = source.get("pptPictureFillFormat") or {}
             data, filename = self.assets.load(resource, fmt.get("relativePath") or "")
-            if data and kind == "AudioShape":
-                graphic = add_audio(shapes, self.slide, box, data, filename)
-                self.audio.append((source, graphic.shape_id))
+            if data and media_type:
+                poster = None
+                if media_type == "video" and source.get("thumbnail"):
+                    poster, _ = self.assets.load(source["thumbnail"])
+                graphic = add_picture(shapes, box, poster or SPEAKER_IMAGE_BYTES, source, self.warnings)
+                embed_media(self.slide, graphic, data, filename, media_type)
+                self.media.append((source, graphic.shape_id))
             elif data:
                 graphic = add_picture(shapes, box, data, source, self.warnings)
             else:
-                label = "Missing audio" if kind == "AudioShape" else "Missing image"
+                label = f"Missing {media_type or 'image'}"
                 graphic = placeholder(shapes, box, label, background)
             if filename:
                 graphic._element._nvXxPr.cNvPr.set("descr", filename)
@@ -798,7 +808,7 @@ def _convert_directory(source, output, asset_dirs, asset_base_url, require_asset
         if page.get("notes"):
             slide.notes_slide.notes_text_frame.text = page["notes"]
         write_transition(slide, page.get("animation") or {}, warnings)
-        write_timing(slide, converter.animations, converter.audio, canvas, warnings)
+        write_timing(slide, converter.animations, converter.media, canvas, warnings)
 
     for message, count in sorted(warnings.items()):
         print(f"Warning: {message} ({count})", file=sys.stderr)

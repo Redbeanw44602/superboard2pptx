@@ -17,7 +17,7 @@
 
 <img width="520" height="62" alt="image" src="https://github.com/user-attachments/assets/9d343e4b-905a-4cf3-8403-a296a7171c65" />
 
- - Use the following command to start the conversion. Since an internet connection is required to download the resources (such as images) contained in the slides, the process may take a while.
+ - Use the following command to start the conversion. Since an internet connection is required to download the resources (such as images, audios, videos) contained in the slides, the process may take a while.
 
 ```bash
 python superboard_to_pptx.py download output.pptx
