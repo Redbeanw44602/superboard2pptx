@@ -117,15 +117,12 @@ def text_paragraphs(text):
         yield runs, paragraph_style
 
 
-def format_paragraph(paragraph, attrs, font_size=None):
+def format_paragraph(paragraph, attrs, line_spacing):
     paragraph.alignment = ALIGNMENTS.get(attrs.get("align"), PP_ALIGN.LEFT)
     paragraph.space_before = Pt((attrs.get("paragraphHeight") or {}).get("pre", 0))
     paragraph.space_after = Pt((attrs.get("paragraphHeight") or {}).get("next", 0))
-    if attrs.get("rowHeight"):
-        row_height = float(attrs["rowHeight"])
-        # Use point spacing for multiline boxes to preserve their line heights
-        # when PowerPoint substitutes fonts.
-        paragraph.line_spacing = Pt(row_height * font_size) if font_size else row_height
+    if line_spacing is not None:
+        paragraph.line_spacing = line_spacing
     props = paragraph._p.get_or_add_pPr()
     if attrs.get("firstLineIndent") is not None:
         props.set("indent", str(emu(attrs["firstLineIndent"])))
@@ -174,12 +171,22 @@ def write_text(frame, text, cell=None):
     for side in ("left", "top", "right", "bottom"):
         setattr(cell or frame, f"margin_{side}", emu(text.get("padding" + side.title(), 0)))
     paragraphs = list(text_paragraphs(text))
-    fixed_spacing = cell is None and len(paragraphs) > 1
     last_size = 18.0
     for index, (runs, attrs) in enumerate(paragraphs):
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
         font_size = max((float(s["size"]) for _, s in runs if s.get("size")), default=None)
-        format_paragraph(paragraph, attrs, font_size if fixed_spacing else None)
+        spacing = float(attrs["rowHeight"]) if attrs.get("rowHeight") else None
+        if cell is None and font_size and spacing is not None:
+            line_height = Pt(font_size * spacing)
+            if len(paragraphs) > 1:
+                # Preserve line heights when PowerPoint substitutes fonts.
+                spacing = line_height
+            elif frame.vertical_anchor == MSO_ANCHOR.TOP and attrs.get("align") == "center":
+                # Excess leading can push a single centered heading onto its rule.
+                available = frame._extents[1]  # height excluding top and bottom margins
+                if Pt(font_size) <= available < line_height:
+                    spacing = available
+        format_paragraph(paragraph, attrs, spacing)
         if runs:
             for value, style in runs:
                 run = paragraph.add_run()
@@ -289,10 +296,14 @@ def write_geometry(shape, paths, box, warnings):
                 warnings[f"Unsupported path command {command}"] += 1
 
 
-def set_paint(shape, paint):
+def remove_theme_style(shape):
     style = shape._element.find(qn("p:style"))
     if style is not None:
         shape._element.remove(style)
+
+
+def set_paint(shape, paint):
+    remove_theme_style(shape)
     sppr = shape._element.spPr
     fill = paint.get("fill") or {}
     # Use the API to insert the fill before any existing line element.
@@ -503,6 +514,8 @@ def add_connector(shapes, source):
     start = transform_point(*xy(source["start"]), transform)
     end = transform_point(*xy(source["end"]), transform)
     shape = shapes.add_connector(MSO_CONNECTOR_TYPE.STRAIGHT, *map(emu, (*start, *end)))
+    if not source.get("shadow"):
+        remove_theme_style(shape)
     stroke = (source.get("paint") or {}).get("stroke") or {}
     arrows = name(source.get("startArrowheadType")), name(source.get("endArrowheadType"))
     line_xml(shape._element.spPr.get_or_add_ln(), stroke, arrows)
